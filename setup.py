@@ -246,7 +246,7 @@ class CMakeBuildExt(build_ext):
 
         build_args = ["--config", config]
 
-        max_jobs = os.cpu_count() or 1
+        max_jobs = int(os.environ.get("MAX_JOBS", "8"))
         build_args.extend(["--parallel", str(max_jobs)])
 
         # Run CMake configure
