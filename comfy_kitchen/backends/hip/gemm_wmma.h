@@ -19,6 +19,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -488,7 +489,17 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // RDNA4 INT8: the balanced 128x256 tile reduces operand LDS traffic,
             // GroupM=8 improves B-tile L2 locality, and BKB=128 halves the K-loop
             // barriers. At every K, including the shallow 3072 of DiT projections.
-            if (device_is_gfx12()) {
+            // Not for a single 128-row tile (M <= 128, e.g. short text-encoder
+            // prompts): there the GEMM streams B once, and the 128x128 tiles' twice
+            // as many blocks keep more of it in flight (9070 XT, M 65..128:
+            // Qwen3-VL 8B down 0.106 -> 0.077 ms, q 0.041 -> 0.027, gate_up
+            // 0.29 -> 0.26). COMFY_KITCHEN_INT8_WIDE_MIN_M moves the cut; 0 restores
+            // the wide tile at every M.
+            static const int wide_min_m = [] {
+                const char* s = std::getenv("COMFY_KITCHEN_INT8_WIDE_MIN_M");
+                return s ? std::atoi(s) : 129;
+            }();
+            if (device_is_gfx12() && M >= wide_min_m) {
                 constexpr int BM = 128, BN = 256, BKB = 128;
                 dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
 
