@@ -489,6 +489,33 @@ def rms_adaln(
     return torch.ops.comfy_kitchen.rms_adaln(x, scale, shift, eps)
 
 
+def rms_adaln_into(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    out: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused RMS-AdaLN writing directly into a contiguous pre-allocated ``out`` buffer."""
+    if (
+        x.device.type == "cuda"
+        and getattr(torch.version, "hip", None)
+        and registry.is_available("hip")
+        and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and out.is_contiguous()
+        and out.shape == x.shape
+        and out.dtype == x.dtype
+        and out.device == x.device
+        and scale.device == x.device
+        and shift.device == x.device
+        and scale.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and shift.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        return _hip_backend.rms_adaln_into(x, scale, shift, out, eps)
+    out.copy_(rms_adaln(x, scale, shift, eps))
+    return out
+
+
 def quantize_per_tensor_fp8(
     x: torch.Tensor,
     scale: torch.Tensor,

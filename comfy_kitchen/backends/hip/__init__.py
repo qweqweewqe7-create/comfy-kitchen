@@ -2063,7 +2063,7 @@ def window_attention(
     return out
 
 
-def _adaln_impl(kernel, x, scale, shift, eps) -> torch.Tensor:
+def _adaln_impl(kernel, x, scale, shift, eps, out=None) -> torch.Tensor:
     """``kernel`` is _C.adaln (LayerNorm) or _C.rms_adaln (RMSNorm)."""
     from comfy_kitchen.backends._modulation import adaln_prep_modulation
 
@@ -2075,12 +2075,19 @@ def _adaln_impl(kernel, x, scale, shift, eps) -> torch.Tensor:
     scale_flat, scale_group = adaln_prep_modulation(scale, x, n, d)
     shift_flat, shift_group = adaln_prep_modulation(shift, x, n, d)
 
-    out = torch.empty_like(x_flat)
+    if out is None:
+        out_flat = torch.empty_like(x_flat)
+        out_ret = out_flat.reshape(orig_shape)
+    else:
+        if out.shape != orig_shape or out.dtype != x.dtype or out.device != x.device or not out.is_contiguous():
+            raise ValueError("out must be contiguous and match x's shape, dtype, and device")
+        out_flat = out.reshape(n, d)
+        out_ret = out
     kernel(
-        _dl(x_flat), _dl(scale_flat), _dl(shift_flat), _dl(out),
+        _dl(x_flat), _dl(scale_flat), _dl(shift_flat), _dl(out_flat),
         n, d, scale_group, shift_group, eps, _stream(x),
     )
-    return out.reshape(orig_shape)
+    return out_ret
 
 
 def adaln(
@@ -2099,6 +2106,16 @@ def rms_adaln(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     return _adaln_impl(_C.rms_adaln, x, scale, shift, eps)
+
+
+def rms_adaln_into(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    out: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    return _adaln_impl(_C.rms_adaln, x, scale, shift, eps, out=out)
 
 
 _INT32_MAX = 2**31 - 1
