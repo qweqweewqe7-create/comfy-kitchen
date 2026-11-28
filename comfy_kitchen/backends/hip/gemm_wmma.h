@@ -377,6 +377,53 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                 }
             }
         }
+    } else if constexpr (requires {
+        epi.bias_value(0);
+        epi.apply_cached_alpha(0.0f, 0.0f);
+    }) {
+        float col_bias[TN];
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+            if (col < N) {
+                col_bias[j] = epi.bias_value(col);
+            }
+        }
+
+        const bool full_output_tile = (m0 + BM <= M) && (n0 + BN <= N);
+        if (full_output_tile) {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = m0 + wm * (TM * 16) + i * 16 + acc_row(lane, e);
+                    OutT* crow = C + static_cast<int64_t>(r) * ldc;
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+                        crow[col] = static_cast<OutT>(
+                            epi.apply_cached_alpha(Mma::get(acc[i][j], e), col_bias[j]));
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int r = m0 + wm * (TM * 16) + i * 16 + acc_row(lane, e);
+                    if (r >= M) continue;
+                    OutT* crow = C + static_cast<int64_t>(r) * ldc;
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+                        if (col >= N) continue;
+                        crow[col] = static_cast<OutT>(
+                            epi.apply_cached_alpha(Mma::get(acc[i][j], e), col_bias[j]));
+                    }
+                }
+            }
+        }
     } else {
         #pragma unroll
         for (int i = 0; i < TM; ++i) {
@@ -485,21 +532,23 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
     const bool skinny = (M <= 64 || N <= 64);
 
     if (!skinny && blocks_128 >= wgps) {
-        if constexpr (std::is_same_v<Mma, MmaInt8>) {
-            // RDNA4 INT8: the balanced 128x256 tile reduces operand LDS traffic,
-            // GroupM=8 improves B-tile L2 locality, and BKB=128 halves the K-loop
-            // barriers. At every K, including the shallow 3072 of DiT projections.
-            // Not for a single 128-row tile (M <= 128, e.g. short text-encoder
-            // prompts): there the GEMM streams B once, and the 128x128 tiles' twice
-            // as many blocks keep more of it in flight (9070 XT, M 65..128:
-            // Qwen3-VL 8B down 0.106 -> 0.077 ms, q 0.041 -> 0.027, gate_up
-            // 0.29 -> 0.26). COMFY_KITCHEN_INT8_WIDE_MIN_M moves the cut; 0 restores
-            // the wide tile at every M.
+        if constexpr (std::is_same_v<Mma, MmaInt8> || std::is_same_v<Mma, MmaFp8>) {
+            // RDNA4 8-bit WMMA (INT8 & FP8): the balanced 128x256 tile reduces operand LDS
+            // traffic, GroupM=8 improves B-tile L2 locality, and BKB=128 halves the K-loop
+            // barriers. Keep 128x128 for a single 128-row tile (M <= 128), narrow N <= 128,
+            // or when the wider 128x256 grid would underfill the device WGPs.
             static const int wide_min_m = [] {
                 const char* s = std::getenv("COMFY_KITCHEN_INT8_WIDE_MIN_M");
                 return s ? std::atoi(s) : 129;
             }();
-            if (device_is_gfx12() && M >= wide_min_m) {
+            static const bool fp8_wide = [] {
+                const char* s = std::getenv("COMFY_KITCHEN_FP8_WIDE");
+                return s ? (std::atoi(s) != 0) : true;
+            }();
+            const int blocks_128x256 = ((M + 127) / 128) * ((N + 255) / 256);
+            const bool allow_wide = std::is_same_v<Mma, MmaInt8> || fp8_wide;
+            if (allow_wide && device_is_gfx12() && M >= wide_min_m && N > 128 &&
+                blocks_128x256 >= wgps) {
                 constexpr int BM = 128, BN = 256, BKB = 128;
                 dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
 
