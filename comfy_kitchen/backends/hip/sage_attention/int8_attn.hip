@@ -519,7 +519,9 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
 #pragma unroll
         for (int i = 0; i < (kKUnits + S::kThreads - 1) / S::kThreads; ++i) {
             const int idx = tid + i * S::kThreads;
-            if (kKUnits % S::kThreads != 0 && idx >= kKUnits) break;
+            if constexpr (kKUnits % S::kThreads != 0) {
+                if (idx >= kKUnits) break;
+            }
             const int row = idx / kUnitsK;
             const int unit = idx % kUnitsK;
             uint4 val = {0u, 0u, 0u, 0u};
@@ -531,14 +533,19 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
         }
         // V tile: [d][key], already transposed and zero padded by the quantizer,
         // so a whole CTA_K tile is always in bounds.
+        static_assert(S::kThreads % kUnitsV == 0);
+        const int8_t* v_src = v_head + static_cast<int64_t>(tid / kUnitsV) * v_stride_d +
+                              kb0 + (tid % kUnitsV) * 16;
+        const int64_t v_step = static_cast<int64_t>(S::kThreads / kUnitsV) * v_stride_d;
 #pragma unroll
         for (int i = 0; i < (kVUnits + S::kThreads - 1) / S::kThreads; ++i) {
             const int idx = tid + i * S::kThreads;
-            if (kVUnits % S::kThreads != 0 && idx >= kVUnits) break;
+            if constexpr (kVUnits % S::kThreads != 0) {
+                if (idx >= kVUnits) break;
+            }
             const int row = idx / kUnitsV;
             const int unit = idx % kUnitsV;
-            const uint4 val = *reinterpret_cast<const uint4*>(
-                v_head + static_cast<int64_t>(row) * v_stride_d + kb0 + unit * 16);
+            const uint4 val = *reinterpret_cast<const uint4*>(v_src + i * v_step);
             *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16) = uint2{val.x, val.y};
             *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16 + 8) = uint2{val.z, val.w};
         }
