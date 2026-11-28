@@ -42,6 +42,16 @@ struct EpiTensorwise {
 
     __forceinline__ __device__ void init() { alpha = scale_a[0] * scale_b[0]; }
 
+    __forceinline__ __device__ float bias_value(int col) const {
+        return bias ? load_scalar(bias, bias_code, col) : 0.0f;
+    }
+
+    __forceinline__ __device__ float apply_cached_alpha(float acc, float b) const {
+        float v = acc * alpha;
+        if (bias) v += b;
+        return v;
+    }
+
     __forceinline__ __device__ float operator()(int, int col, float acc) const {
         float v = acc * alpha;
         if (bias) v += load_scalar(bias, bias_code, col);
