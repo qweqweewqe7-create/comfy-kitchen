@@ -71,6 +71,7 @@ __all__ = [
     "group_norm_silu_pad3d",
     "group_norm_stats3d",
     "rms_adaln",
+    "rms_adaln_dtype",
     # Attention
     "PrequantizedInt8Attention",
     "int8_attention",
@@ -487,6 +488,19 @@ def rms_adaln(
         Normalized and modulated tensor with the same shape as x
     """
     return torch.ops.comfy_kitchen.rms_adaln(x, scale, shift, eps)
+
+
+def rms_adaln_dtype(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """:func:`rms_adaln` computed at x's precision and written as out_dtype, for a stream
+    whose reader takes a narrower dtype. Saves the fp32 output and the cast after it; the
+    values match rms_adaln(...).to(out_dtype) bit for bit on HIP."""
+    return torch.ops.comfy_kitchen.rms_adaln_dtype(x, scale, shift, eps, DTYPE_TO_CODE[out_dtype])
 
 
 def rms_adaln_into(

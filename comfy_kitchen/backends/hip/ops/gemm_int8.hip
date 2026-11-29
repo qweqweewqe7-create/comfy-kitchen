@@ -564,8 +564,12 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
                     __bf16* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
                     #pragma unroll
                     for (int j = 0; j < TN; ++j) {
-                        float f0 = MmaInt8::get(acc[i][j], 2 * p) * row_scale[i][2 * p] * col_scale[j];
-                        float f1 = MmaInt8::get(acc[i][j], 2 * p + 1) * row_scale[i][2 * p + 1] * col_scale[j];
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float f0 = MmaInt8::get(acc[i][j], 2 * p) * row_scale[i][2 * p];
+                        f0 *= col_scale[j];
+                        float f1 = MmaInt8::get(acc[i][j], 2 * p + 1) * row_scale[i][2 * p + 1];
+                        f1 *= col_scale[j];
                         if constexpr (kBias) { f0 += col_bias[j]; f1 += col_bias[j]; }
                         const uint32_t v0 = rne(f0), v1 = rne(f1);
                         const uint32_t send = odd ? v0 : v1;

@@ -224,7 +224,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
     sb.load(B, n0, N, 0, kbytes);
     sa.store(As);
     sb.store(Bs);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
 
     for (int kb0 = 0; kb0 < kbytes; kb0 += BKB) {
         const int knext = kb0 + BKB;
@@ -279,10 +279,10 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
         }
 
         if (has_next) {
-            __syncthreads();  // all warps have finished reading the current tile
+            __barrier(__CLK_LOCAL_MEM_FENCE);  // all warps have finished reading the current tile
             sa.store(As);
             sb.store(Bs);
-            __syncthreads();
+            __barrier(__CLK_LOCAL_MEM_FENCE);
         }
     }
 

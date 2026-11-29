@@ -122,7 +122,7 @@ void launch_sage_int8_attn(const void*, const void*, const void*, void*, const v
                            float, int, hipStream_t);
 
 void launch_adaln_kernel(const void*, const void*, const void*, void*, int, int, int, int, float,
-                         int, int, int, bool, hipStream_t);
+                         int, int, int, int, bool, hipStream_t);
 void launch_group_norm_silu_pad3d(const void*, const void*, const void*, void*, void*,
                                   const void*, int, int, int, int, int, int, float, int, int, int,
                                   int, int, bool, bool, int64_t, int, hipStream_t);
@@ -1202,10 +1202,11 @@ static void adaln_impl(const char* kFn, nb::ndarray<>& x, nb::ndarray<>& scale,
     require_dtype(out, 0, 2, kFn, "out");
     require_dtype(scale, 0, 2, kFn, "scale");
     require_dtype(shift, 0, 2, kFn, "shift");
-    // The launcher gets one dtype code (x's) and writes out at that width, so a
-    // wider x than out would overrun the output buffer.
-    if (map_dtype_to_code(out.dtype()) != map_dtype_to_code(x.dtype())) {
-        throw std::runtime_error(std::string(kFn) + ": out must have the same dtype as x");
+    const int code = map_dtype_to_code(x.dtype());
+    const int out_code = map_dtype_to_code(out.dtype());
+    if (out_code != code && code != 0) {
+        throw std::runtime_error(std::string(kFn) +
+                                 ": out must be x's dtype, or narrower from fp32");
     }
     require_len(x, static_cast<int64_t>(N) * D, kFn, "x");
     require_len(out, static_cast<int64_t>(N) * D, kFn, "out");
@@ -1220,9 +1221,9 @@ static void adaln_impl(const char* kFn, nb::ndarray<>& x, nb::ndarray<>& scale,
     }
 
     launch_adaln_kernel(x.data(), scale.data(), shift.data(), out.data(), N, D, scale_group,
-                        shift_group, eps, map_dtype_to_code(x.dtype()),
-                        map_dtype_to_code(scale.dtype()), map_dtype_to_code(shift.dtype()),
-                        subtract_mean, reinterpret_cast<hipStream_t>(stream_ptr));
+                        shift_group, eps, code, out_code, map_dtype_to_code(scale.dtype()),
+                        map_dtype_to_code(shift.dtype()), subtract_mean,
+                        reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
 

@@ -69,6 +69,7 @@ __all__ = [
     "edge_collapse_checks",
     "min_cut",
     "rms_adaln",
+    "rms_adaln_dtype",
     "fp16_conv3d",
     "fp16_conv3d_out",
     "fp16_linear",
@@ -2063,7 +2064,7 @@ def window_attention(
     return out
 
 
-def _adaln_impl(kernel, x, scale, shift, eps, out=None) -> torch.Tensor:
+def _adaln_impl(kernel, x, scale, shift, eps, out=None, out_dtype=None) -> torch.Tensor:
     """``kernel`` is _C.adaln (LayerNorm) or _C.rms_adaln (RMSNorm)."""
     from comfy_kitchen.backends._modulation import adaln_prep_modulation
 
@@ -2076,10 +2077,11 @@ def _adaln_impl(kernel, x, scale, shift, eps, out=None) -> torch.Tensor:
     shift_flat, shift_group = adaln_prep_modulation(shift, x, n, d)
 
     if out is None:
-        out_flat = torch.empty_like(x_flat)
+        out_flat = torch.empty_like(x_flat, dtype=out_dtype)
         out_ret = out_flat.reshape(orig_shape)
     else:
-        if out.shape != orig_shape or out.dtype != x.dtype or out.device != x.device or not out.is_contiguous():
+        expected_dtype = x.dtype if out_dtype is None else out_dtype
+        if out.shape != orig_shape or out.dtype != expected_dtype or out.device != x.device or not out.is_contiguous():
             raise ValueError("out must be contiguous and match x's shape, dtype, and device")
         out_flat = out.reshape(n, d)
         out_ret = out
@@ -2106,6 +2108,16 @@ def rms_adaln(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     return _adaln_impl(_C.rms_adaln, x, scale, shift, eps)
+
+
+def rms_adaln_dtype(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float,
+    output_dtype_code: int,
+) -> torch.Tensor:
+    return _adaln_impl(_C.rms_adaln, x, scale, shift, eps, out_dtype=DTYPE_CODE_TO_DTYPE[output_dtype_code])
 
 
 def rms_adaln_into(
@@ -3730,6 +3742,14 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         "rms_adaln": FunctionConstraints(
             params={
                 "x": ParamConstraint(dtypes=floats),
+                "scale": ParamConstraint(dtypes=floats),
+                "shift": ParamConstraint(dtypes=floats),
+            },
+            default_devices=dev,
+        ),
+        "rms_adaln_dtype": FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=frozenset({torch.float32})),
                 "scale": ParamConstraint(dtypes=floats),
                 "shift": ParamConstraint(dtypes=floats),
             },
