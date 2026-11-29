@@ -502,7 +502,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
         constexpr bool kBoundary = decltype(boundary_tag)::value;
         const int kb0 = iter * CTA_K;
 
-        __syncthreads();
+        __barrier(__CLK_LOCAL_MEM_FENCE);
         // The copies count trips from zero rather than striding idx up to the
         // end: with `idx = tid; idx < n; idx += kThreads` the compiler cannot
         // tell every trip runs, guards each load with its own exec branch and
@@ -549,7 +549,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16) = uint2{val.x, val.y};
             *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16 + 8) = uint2{val.z, val.w};
         }
-        __syncthreads();
+        __barrier(__CLK_LOCAL_MEM_FENCE);
 
         float key_scale[KT];
 #pragma unroll

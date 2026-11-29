@@ -5,6 +5,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional
 
+from comfy_kitchen.backends.eager.quantization import DTYPE_CODE_TO_DTYPE
 from comfy_kitchen.registry import registry
 
 
@@ -18,6 +19,13 @@ def rms_adaln(x: Tensor, scale: Tensor, shift: Tensor, eps: float = 1e-6) -> Ten
     """Fused AdaLN with RMSNorm: rmsnorm(x, elementwise_affine=False) * (1 + scale) + shift"""
     normalized = functional.rms_norm(x, x.shape[-1:], eps=eps)
     return normalized * (1 + scale) + shift
+
+
+def rms_adaln_dtype(
+    x: Tensor, scale: Tensor, shift: Tensor, eps: float, output_dtype_code: int
+) -> Tensor:
+    """rms_adaln computed at x's precision and returned as output_dtype_code."""
+    return rms_adaln(x, scale, shift, eps).to(DTYPE_CODE_TO_DTYPE[output_dtype_code])
 
 
 # =============================================================================
@@ -57,4 +65,28 @@ def _op_rms_adaln(
 @_op_rms_adaln.register_fake
 def _op_rms_adaln_fake(x, scale, shift, eps):
     return torch.empty_like(x)
+
+
+@torch.library.custom_op("comfy_kitchen::rms_adaln_dtype", mutates_args=())
+def _op_rms_adaln_dtype(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float,
+    output_dtype_code: int,
+) -> torch.Tensor:
+    kwargs = {
+        "x": x,
+        "scale": scale,
+        "shift": shift,
+        "eps": eps,
+        "output_dtype_code": output_dtype_code,
+    }
+    impl = registry.get_implementation("rms_adaln_dtype", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+@_op_rms_adaln_dtype.register_fake
+def _op_rms_adaln_dtype_fake(x, scale, shift, eps, output_dtype_code):
+    return torch.empty_like(x, dtype=DTYPE_CODE_TO_DTYPE[output_dtype_code])
 

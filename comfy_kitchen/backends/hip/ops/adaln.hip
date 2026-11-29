@@ -238,11 +238,13 @@ __global__ __launch_bounds__(THREADS) void adaln_vec_kernel(
 
 }  // namespace comfy::hip_backend
 
-// subtract_mean selects LayerNorm (true) or RMSNorm (false) statistics.
+// subtract_mean selects LayerNorm (true) or RMSNorm (false) statistics. out_code is the
+// output dtype: code, or half/bf16 when x is fp32.
 extern "C" void launch_adaln_kernel(
     const void* x, const void* scale, const void* shift, void* out,
     int N, int D, int scale_group, int shift_group, float eps,
-    int code, int scale_code, int shift_code, bool subtract_mean, hipStream_t stream) {
+    int code, int out_code, int scale_code, int shift_code, bool subtract_mean,
+    hipStream_t stream) {
 
     using namespace comfy::hip_backend;
 
@@ -255,7 +257,7 @@ extern "C" void launch_adaln_kernel(
     // 16-byte rows: D % 8 == 0 keeps every row, scale and shift chunk aligned once the
     // base pointers are.
     const auto aligned16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
-    if ((code == 1 || code == 2) && D % 8 == 0 && D <= 8 * kAdaLNVecWideThreads * 4 &&
+    if ((code == 1 || code == 2) && out_code == code && D % 8 == 0 && D <= 8 * kAdaLNVecWideThreads * 4 &&
         aligned16(x) && aligned16(out) && aligned16(scale) && aligned16(shift)) {
 #define CK_ADALN_VEC(T, MEAN, THR, VPT)                                                      \
     adaln_vec_kernel<T, MEAN, THR, VPT><<<N, THR, 0, stream>>>(                              \
@@ -306,11 +308,11 @@ extern "C" void launch_adaln_kernel(
         CK_ADALN_LAUNCH(T, false);         \
     }
 
-    if (code == 0) {
+    if (out_code == 0) {
         CK_ADALN_DISPATCH(float);
-    } else if (code == 1) {
+    } else if (out_code == 1) {
         CK_ADALN_DISPATCH(__half);
-    } else if (code == 2) {
+    } else if (out_code == 2) {
         CK_ADALN_DISPATCH(__bf16);
     } else {
         throw std::runtime_error("adaln: unsupported dtype");
