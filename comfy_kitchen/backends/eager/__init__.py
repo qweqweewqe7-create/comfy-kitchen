@@ -11,6 +11,7 @@ __all__ = [
     "sol_attn",
     "vsa2_attn",
     "rms_adaln",
+    "rms_adaln_dtype",
     "apply_rope",
     "apply_rope_",
     "apply_rope1",
@@ -119,7 +120,7 @@ from .adapters import (
     weight_decompose,
     weight_decompose_backward,
 )
-from .adaln import adaln, rms_adaln
+from .adaln import adaln, rms_adaln, rms_adaln_dtype
 from .awq import gemv_awq_w4a16
 from .conv3d import fp16_conv3d, fp16_conv3d_out
 from .convrot_w4a4 import (
@@ -200,6 +201,14 @@ def _build_constraints() -> dict:
             default_devices=all_devices,
         ),
         "rms_adaln": FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=standard_floats),
+                "scale": ParamConstraint(dtypes=standard_floats),
+                "shift": ParamConstraint(dtypes=standard_floats),
+            },
+            default_devices=all_devices,
+        ),
+        "rms_adaln_dtype": FunctionConstraints(
             params={
                 "x": ParamConstraint(dtypes=standard_floats),
                 "scale": ParamConstraint(dtypes=standard_floats),
