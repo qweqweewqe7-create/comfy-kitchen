@@ -471,7 +471,7 @@ __forceinline__ __device__ float block_reduce_max(float v, float* warp_smem, flo
     if (lane == 0) {
         warp_smem[wid] = v;
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     if (wid == 0) {
         float total = lane < NUM_WARPS ? warp_smem[lane] : 0.0f;
         total = warp_reduce_max(total);
@@ -479,7 +479,7 @@ __forceinline__ __device__ float block_reduce_max(float v, float* warp_smem, flo
             *block_smem = total;
         }
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     return *block_smem;
 }
 
@@ -500,7 +500,7 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
     if (lane == 0) {
         warp_smem[wid] = v;
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     if (wid == 0) {
         float total = lane < NUM_WARPS ? warp_smem[lane] : 0.0f;
         total = warp_reduce_sum(total);
@@ -508,7 +508,7 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
             *block_smem = total;
         }
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     return *block_smem;
 }
 
@@ -557,14 +557,18 @@ __forceinline__ __device__ float convrot_fht_stage64_store_absmax_typed(
     const float y1 = 0.5f * (x0 + x1 - x2 + x3);
     const float y2 = 0.5f * (x0 - x1 + x2 + x3);
     const float y3 = 0.5f * (-x0 + x1 + x2 + x3);
-    output[base] = store_row_value<RowT>(y0);
-    output[base + S] = store_row_value<RowT>(y1);
-    output[base + 2 * S] = store_row_value<RowT>(y2);
-    output[base + 3 * S] = store_row_value<RowT>(y3);
-    const float a0 = fabsf(load_row_value(output[base]));
-    const float a1 = fabsf(load_row_value(output[base + S]));
-    const float a2 = fabsf(load_row_value(output[base + 2 * S]));
-    const float a3 = fabsf(load_row_value(output[base + 3 * S]));
+    const RowT r0 = store_row_value<RowT>(y0);
+    const RowT r1 = store_row_value<RowT>(y1);
+    const RowT r2 = store_row_value<RowT>(y2);
+    const RowT r3 = store_row_value<RowT>(y3);
+    output[base] = r0;
+    output[base + S] = r1;
+    output[base + 2 * S] = r2;
+    output[base + 3 * S] = r3;
+    const float a0 = fabsf(load_row_value(r0));
+    const float a1 = fabsf(load_row_value(r1));
+    const float a2 = fabsf(load_row_value(r2));
+    const float a3 = fabsf(load_row_value(r3));
     return fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
 }
 
@@ -1013,8 +1017,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         buf1[s16_base + 48] = s16_y3;
 
         // S=64 consumes values produced by both waves of the 64-thread
-        // subgroup, so this one must remain a full-block barrier.
-        __syncthreads();
+        // subgroup, syncing only LDS (buf1).
+        __barrier(__CLK_LOCAL_MEM_FENCE);
 
         if (active) {
             abs_max = fmaxf(
@@ -1022,7 +1026,9 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 convrot_fht_stage64_store_absmax_typed<64, RowT>(
                     buf1, row_buf + group_col, lane));
         }
-        __syncthreads();
+        if (it + 1 < iters) {
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+        }
     }
 
     abs_max = block_reduce_max<kWarps>(abs_max, warp_smem, &block_smem);
