@@ -111,6 +111,28 @@ struct EpiRowwiseNoBias {
 
     __forceinline__ __device__ void init() {}
 
+    __forceinline__ __device__ float row_scale(int row) const {
+        return scale_a[row];
+    }
+
+    __forceinline__ __device__ float col_scale(int col) const {
+        return scale_b[col];
+    }
+
+    __forceinline__ __device__ float bias_value(int) const {
+        return 0.0f;
+    }
+
+    __forceinline__ __device__ float apply_cached(
+        float acc, float sa, float sb, float
+    ) const {
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        float v = acc * sa;
+        v *= sb;
+        return v;
+    }
+
     __forceinline__ __device__ float operator()(int row, int col, float acc) const {
         return acc * scale_a[row] * scale_b[col];
     }

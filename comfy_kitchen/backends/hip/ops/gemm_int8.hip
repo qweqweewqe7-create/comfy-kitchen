@@ -64,9 +64,9 @@ __global__ __launch_bounds__(256) void gemv_int8_kernel(
     }
 }
 
-template <typename OutT>
+template <typename OutT, typename Epi = EpiRowwise>
 static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N, int K, int ldc,
-                        EpiRowwise epi, hipStream_t stream) {
+                        Epi epi, hipStream_t stream) {
     const uint8_t* Au = reinterpret_cast<const uint8_t*>(A);
     const uint8_t* Bu = reinterpret_cast<const uint8_t*>(B);
 
@@ -76,7 +76,7 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
         gemv_int8_kernel<false><<<grid, block, 0, stream>>>(Au, Bu, C, M, N, K, ldc, epi);
         return;
     }
-    launch_gemm_wmma<MmaInt8, EpiRowwise, OutT>(Au, Bu, C, M, N, K, ldc, epi, stream);
+    launch_gemm_wmma<MmaInt8, Epi, OutT>(Au, Bu, C, M, N, K, ldc, epi, stream);
 }
 
 }  // namespace comfy::hip_backend
@@ -112,7 +112,12 @@ extern "C" void launch_int8_gemm_kernel(
     const int8_t* B = static_cast<const int8_t*>(b);
 
     if (out_code == kBF16) {
-        launch_int8<__bf16>(A, B, static_cast<__bf16*>(c), M, N, K, ldc, epi, stream);
+        if (bias == nullptr && scale_b_stride == 1) {
+            EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
+            launch_int8<__bf16, EpiRowwiseNoBias>(A, B, static_cast<__bf16*>(c), M, N, K, ldc, no_bias, stream);
+        } else {
+            launch_int8<__bf16>(A, B, static_cast<__bf16*>(c), M, N, K, ldc, epi, stream);
+        }
     } else if (out_code == kF16) {
         launch_int8<__half>(A, B, static_cast<__half*>(c), M, N, K, ldc, epi, stream);
     } else if (out_code == kF32) {
