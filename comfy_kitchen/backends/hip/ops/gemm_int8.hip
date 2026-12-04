@@ -119,7 +119,12 @@ extern "C" void launch_int8_gemm_kernel(
             launch_int8<__bf16>(A, B, static_cast<__bf16*>(c), M, N, K, ldc, epi, stream);
         }
     } else if (out_code == kF16) {
-        launch_int8<__half>(A, B, static_cast<__half*>(c), M, N, K, ldc, epi, stream);
+        if (bias == nullptr && scale_b_stride == 1) {
+            EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
+            launch_int8<__half, EpiRowwiseNoBias>(A, B, static_cast<__half*>(c), M, N, K, ldc, no_bias, stream);
+        } else {
+            launch_int8<__half>(A, B, static_cast<__half*>(c), M, N, K, ldc, epi, stream);
+        }
     } else if (out_code == kF32) {
         launch_int8<float>(A, B, static_cast<float*>(c), M, N, K, ldc, epi, stream);
     } else {
@@ -707,9 +712,16 @@ extern "C" void launch_int8_gemm_a_tiled128_kernel(
                 b_tiled != 0, stream);
         }
     } else if (out_code == kF16) {
-        launch_int8_tiled_a(
-            A, B, static_cast<__half*>(c), M, N, K, ldc, epi,
+        if (epi.bias == nullptr && epi.scale_b_stride == 1) {
+            EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
+            launch_int8_tiled_a(
+                A, B, static_cast<__half*>(c), M, N, K, ldc, no_bias,
                 b_tiled != 0, stream);
+        } else {
+            launch_int8_tiled_a(
+                A, B, static_cast<__half*>(c), M, N, K, ldc, epi,
+                b_tiled != 0, stream);
+        }
     } else if (out_code == kF32) {
         launch_int8_tiled_a(
             A, B, static_cast<float*>(c), M, N, K, ldc, epi,
