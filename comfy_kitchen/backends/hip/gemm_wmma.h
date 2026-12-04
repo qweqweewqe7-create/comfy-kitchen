@@ -152,6 +152,33 @@ struct GemmOperandA<const uint8_t*> {
     using type = const uint8_t* __restrict__;
 };
 
+#if defined(COMFY_MMA_GFX12)
+template <typename OutT>
+__forceinline__ __device__ uint32_t dpp_pack_16bit_pair(float f0, float f1, int odd) {
+    static_assert(std::is_same_v<OutT, __bf16> || std::is_same_v<OutT, __half>);
+    if constexpr (std::is_same_v<OutT, __bf16>) {
+        auto rne = [](float f) {
+            const uint32_t u = __float_as_uint(f);
+            return u + 0x7fffu + ((u >> 16) & 1u);
+        };
+        const uint32_t v0 = rne(f0), v1 = rne(f1);
+        const uint32_t send = odd ? v0 : v1;
+        const uint32_t recv = static_cast<uint32_t>(
+            __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
+        const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
+        return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+    } else {
+        const uint32_t v0 = static_cast<uint32_t>(__half_as_ushort(__float2half(f0)));
+        const uint32_t v1 = static_cast<uint32_t>(__half_as_ushort(__float2half(f1)));
+        const uint32_t send = odd ? v0 : v1;
+        const uint32_t recv = static_cast<uint32_t>(
+            __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
+        const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
+        return __builtin_amdgcn_perm(hi, lo, 0x05040100u);
+    }
+}
+#endif
+
 // Epi is a functor: float operator()(int row, int col, float acc) const.
 template <typename Mma, typename Epi, typename OutT,
           int BM, int BN, int BKB, int WARPS_M, int WARPS_N, int TM, int TN,
@@ -331,7 +358,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 
         if (full_output_tile) {
 #if defined(COMFY_MMA_GFX12)
-            if constexpr (DPP_STORE && std::is_same_v<OutT, __bf16>) {
+            if constexpr (DPP_STORE && (std::is_same_v<OutT, __bf16> || std::is_same_v<OutT, __half>)) {
                 if ((ldc & 1) == 0) {
                     const int odd = lane & 1;
                     const int row0 = m0 + wm * (TM * 16) + 8 * (lane / 16) + odd;
@@ -341,28 +368,20 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                         #pragma unroll
                         for (int e = 0; e < 8; ++e)
                             row_scale[i][e] = epi.row_scale(row0 - odd + i * 16 + e);
-                    auto rne = [](float f) {
-                        const uint32_t u = __float_as_uint(f);
-                        return u + 0x7fffu + ((u >> 16) & 1u);
-                    };
-                    __bf16* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
+                    OutT* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
                     #pragma unroll
                     for (int i = 0; i < TM; ++i) {
                         #pragma unroll
                         for (int p = 0; p < 4; ++p) {
-                            __bf16* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
+                            OutT* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
                             #pragma unroll
                             for (int j = 0; j < TN; ++j) {
                                 const float f0 = epi.apply_cached(
                                     Mma::get(acc[i][j], 2 * p), row_scale[i][2 * p], col_scale[j], col_bias[j]);
                                 const float f1 = epi.apply_cached(
                                     Mma::get(acc[i][j], 2 * p + 1), row_scale[i][2 * p + 1], col_scale[j], col_bias[j]);
-                                const uint32_t v0 = rne(f0), v1 = rne(f1);
-                                const uint32_t send = odd ? v0 : v1;
-                                const uint32_t recv = static_cast<uint32_t>(
-                                    __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
-                                const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
-                                *reinterpret_cast<uint32_t*>(rowp + j * 16) = __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+                                *reinterpret_cast<uint32_t*>(rowp + j * 16) =
+                                    dpp_pack_16bit_pair<OutT>(f0, f1, odd);
                             }
                         }
                     }
@@ -446,30 +465,22 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
         const bool full_output_tile = (m0 + BM <= M) && (n0 + BN <= N);
         if (full_output_tile) {
 #if defined(COMFY_MMA_GFX12)
-            if constexpr (DPP_STORE && std::is_same_v<OutT, __bf16>) {
+            if constexpr (DPP_STORE && (std::is_same_v<OutT, __bf16> || std::is_same_v<OutT, __half>)) {
                 if ((ldc & 1) == 0) {
                     const int odd = lane & 1;
                     const int row0 = m0 + wm * (TM * 16) + 8 * (lane / 16) + odd;
-                    auto rne = [](float f) {
-                        const uint32_t u = __float_as_uint(f);
-                        return u + 0x7fffu + ((u >> 16) & 1u);
-                    };
-                    __bf16* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
+                    OutT* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
                     #pragma unroll
                     for (int i = 0; i < TM; ++i) {
                         #pragma unroll
                         for (int p = 0; p < 4; ++p) {
-                            __bf16* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
+                            OutT* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
                             #pragma unroll
                             for (int j = 0; j < TN; ++j) {
                                 const float f0 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p), col_bias[j]);
                                 const float f1 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p + 1), col_bias[j]);
-                                const uint32_t v0 = rne(f0), v1 = rne(f1);
-                                const uint32_t send = odd ? v0 : v1;
-                                const uint32_t recv = static_cast<uint32_t>(
-                                    __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
-                                const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
-                                *reinterpret_cast<uint32_t*>(rowp + j * 16) = __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+                                *reinterpret_cast<uint32_t*>(rowp + j * 16) =
+                                    dpp_pack_16bit_pair<OutT>(f0, f1, odd);
                             }
                         }
                     }
@@ -680,7 +691,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
                 col_bias[j] = epi.bias_value(col);
             }
         }
-        if constexpr (std::is_same_v<OutT, __bf16>) {
+        if constexpr (std::is_same_v<OutT, __bf16> || std::is_same_v<OutT, __half>) {
             if (full_output_tile && (ldc & 1) == 0) {
                 const int odd = lane & 1;
                 const int row0 = m0 + wm * (TM * 16) + 8 * (lane / 16) + odd;
@@ -690,28 +701,20 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
                     #pragma unroll
                     for (int e = 0; e < 8; ++e)
                         row_scale[i][e] = epi.row_scale(row0 - odd + i * 16 + e);
-                auto rne = [](float f) {
-                    const uint32_t u = __float_as_uint(f);
-                    return u + 0x7fffu + ((u >> 16) & 1u);
-                };
-                __bf16* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
+                OutT* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
                 #pragma unroll
                 for (int i = 0; i < TM; ++i) {
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
-                        __bf16* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
+                        OutT* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
                         #pragma unroll
                         for (int j = 0; j < TN; ++j) {
                             const float f0 = epi.apply_cached(
                                 Mma::get(acc[i][j], 2 * p), row_scale[i][2 * p], col_scale[j], col_bias[j]);
                             const float f1 = epi.apply_cached(
                                 Mma::get(acc[i][j], 2 * p + 1), row_scale[i][2 * p + 1], col_scale[j], col_bias[j]);
-                            const uint32_t v0 = rne(f0), v1 = rne(f1);
-                            const uint32_t send = odd ? v0 : v1;
-                            const uint32_t recv = static_cast<uint32_t>(
-                                __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
-                            const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
-                            *reinterpret_cast<uint32_t*>(rowp + j * 16) = __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+                            *reinterpret_cast<uint32_t*>(rowp + j * 16) =
+                                dpp_pack_16bit_pair<OutT>(f0, f1, odd);
                         }
                     }
                 }
@@ -745,30 +748,22 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
             const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
             if (col < N) col_bias[j] = epi.bias_value(col);
         }
-        if constexpr (std::is_same_v<OutT, __bf16>) {
+        if constexpr (std::is_same_v<OutT, __bf16> || std::is_same_v<OutT, __half>) {
             if (full_output_tile && (ldc & 1) == 0) {
                 const int odd = lane & 1;
                 const int row0 = m0 + wm * (TM * 16) + 8 * (lane / 16) + odd;
-                auto rne = [](float f) {
-                    const uint32_t u = __float_as_uint(f);
-                    return u + 0x7fffu + ((u >> 16) & 1u);
-                };
-                __bf16* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
+                OutT* cp = C + static_cast<int64_t>(row0) * ldc + n0 + wn * (TN * 16) + (lane & 14);
                 #pragma unroll
                 for (int i = 0; i < TM; ++i) {
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
-                        __bf16* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
+                        OutT* rowp = cp + static_cast<int64_t>(i * 16 + 2 * p) * ldc;
                         #pragma unroll
                         for (int j = 0; j < TN; ++j) {
                             const float f0 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p), col_bias[j]);
                             const float f1 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p + 1), col_bias[j]);
-                            const uint32_t v0 = rne(f0), v1 = rne(f1);
-                            const uint32_t send = odd ? v0 : v1;
-                            const uint32_t recv = static_cast<uint32_t>(
-                                __builtin_amdgcn_update_dpp(0, static_cast<int>(send), 0xB1, 0xF, 0xF, true));
-                            const uint32_t lo = odd ? recv : v0, hi = odd ? v1 : recv;
-                            *reinterpret_cast<uint32_t*>(rowp + j * 16) = __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+                            *reinterpret_cast<uint32_t*>(rowp + j * 16) =
+                                dpp_pack_16bit_pair<OutT>(f0, f1, odd);
                         }
                     }
                 }
