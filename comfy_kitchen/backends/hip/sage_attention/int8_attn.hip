@@ -338,7 +338,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged, BlockQOverride>::kThreads)
     constexpr bool kCustomMask = kMask != MaskMode::kNone;
 #if defined(COMFY_MMA_GFX12)
     constexpr bool kBiasPV = (HD == 128 && (!kCustomMask || kPrepared)) ||
-                             (HD == 64 && (kPreparedKey || kDirectKey || kPreparedDense16));
+                             (HD == 64 && (!kCustomMask || kPreparedKey || kDirectKey || kPreparedDense16));
 #else
     constexpr bool kBiasPV = false;
 #endif
@@ -561,6 +561,10 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged, BlockQOverride>::kThreads)
                 const int u_swiz = unit ^ ((row & 15) >> 1);
                 const uint4 sv = (row & 1) ? uint4{val.z, val.w, val.x, val.y} : val;
                 *reinterpret_cast<uint4*>(sk + row * kStrideK + u_swiz * 16) = sv;
+            } else if constexpr (SwizzleLds && HD == 64) {
+                const int u_swiz = unit ^ ((row >> 2) & 3);
+                const uint4 sv = (row & 2) ? uint4{val.z, val.w, val.x, val.y} : val;
+                *reinterpret_cast<uint4*>(sk + row * kStrideK + u_swiz * 16) = sv;
             } else {
                 *reinterpret_cast<uint2*>(sk + row * kStrideK + unit * 16) = uint2{val.x, val.y};
                 *reinterpret_cast<uint2*>(sk + row * kStrideK + unit * 16 + 8) = uint2{val.z, val.w};
@@ -643,6 +647,10 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged, BlockQOverride>::kThreads)
                     if constexpr (SwizzleLds && HD == 128) {
                         const int row = fk * 16 + r;
                         const int chunk8 = (dt * 2 + (lane >> 4)) ^ r;
+                        kf = *reinterpret_cast<const v2i*>(sk_cur + row * kStrideK + chunk8 * 8);
+                    } else if constexpr (SwizzleLds && HD == 64) {
+                        const int row = fk * 16 + r;
+                        const int chunk8 = (dt * 2 + (lane >> 4)) ^ (r >> 1);
                         kf = *reinterpret_cast<const v2i*>(sk_cur + row * kStrideK + chunk8 * 8);
                     } else {
                         kf = MmaInt8::load_aligned(sk_cur, fk * 16 + r, dt * 16, kStrideK, lane);
@@ -1069,8 +1077,8 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
                 int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
                 int64_t o_stride_h, int64_t o_stride_n, float sm_scale, hipStream_t stream) {
 
-    if constexpr (HD == 128 && CTA_K == 64 && kMask == MaskMode::kNone) {
-        if constexpr (std::is_same_v<OutT, __bf16>) {
+    if constexpr ((HD == 128 || HD == 64) && CTA_K == 64 && kMask == MaskMode::kNone) {
+        if constexpr (HD == 128 && std::is_same_v<OutT, __bf16>) {
             static const bool fast_opt = [] {
                 const char* s = std::getenv("COMFY_KITCHEN_FAST_OPT");
                 return s && std::atoi(s) != 0;
@@ -1085,20 +1093,34 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
                 return;
             }
         }
-        // Track A (100% bit-exact): BlockQ=256 (16 waves/block) + 32 KiB 0-pad XOR-swizzled
-        // double-buffered LDS halves K/V global+LDS traffic and barriers (1/iter) when 256-tiling
-        // introduces no extra tail Q block and fills the GPU (>= 256 blocks = 8 blocks/WGP).
+        // Track A (100% bit-exact for HD=128): 0-pad XOR-swizzled double-buffered LDS (1 barrier/iter).
+        // Use BlockQ=256 (16 waves/block) when qo_len is a clean multiple of 256 and the
+        // grid fills the GPU (>= 256 blocks); for HD=64 also fall back to BlockQ=128
+        // (8 waves/block, 16 KiB LDS) when kv_len >= 512 (e.g. Sol-H3-VAE).
         const int blocks256 = div_ceil_host(qo_len, 256);
         const int blocks128 = div_ceil_host(qo_len, 128);
         if (kv_len >= 2048 && blocks256 * 2 == blocks128 &&
             static_cast<int64_t>(blocks256) * num_qo_heads * batch >= 256) {
             const dim3 g256(blocks256, num_qo_heads, batch);
-            int8_attn_kernel<128, 64, MaskMode::kNone, OutT, false, true, 256, true><<<g256, 512, 0, stream>>>(
+            int8_attn_kernel<HD, 64, MaskMode::kNone, OutT, false, true, 256, true><<<g256, 512, 0, stream>>>(
                 q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q,
                 mask_stride_k, mask_dtype_code, qo_len, kv_len, qo_len_padded, k_groups_per_head,
                 num_kv_groups, q_stride_b, q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,
                 v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale);
             return;
+        }
+        if constexpr (HD == 64) {
+            if (kv_len >= 512) {
+                // HD=64 double-buffered LDS is only 16 KiB (full occupancy on RDNA4),
+                // giving Sol-H3-VAE / medium D64 shapes ~4-5% speedup with 1 barrier/iter.
+                const dim3 g128(blocks128, num_qo_heads, batch);
+                int8_attn_kernel<64, 64, MaskMode::kNone, OutT, false, true, 128, true><<<g128, 256, 0, stream>>>(
+                    q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q,
+                    mask_stride_k, mask_dtype_code, qo_len, kv_len, qo_len_padded, k_groups_per_head,
+                    num_kv_groups, q_stride_b, q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,
+                    v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale);
+                return;
+            }
         }
     }
     const dim3 grid(div_ceil_host(qo_len, Shape<HD, kMask>::kBlockQ), num_qo_heads, batch);
