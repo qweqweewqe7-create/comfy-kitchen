@@ -492,12 +492,14 @@ def test_int8_generic_tiled_a_is_exact(hip, m, n, k):
             assert torch.equal(row_major, reference)
 
 
-def test_int8_gemm_optimization_roundtrip():
+def test_int8_gemm_optimization_roundtrip(hip, monkeypatch):
     # A resident per-channel INT8 weight is reordered in place inside its byte buffer;
     # the layout computes the same linear for every M (the big-tile kernel takes the
     # GEMV rows too), dequantizes to the same values, refuses to serialize the
     # tiled form, and leaves ineligible shapes alone.
     skip_unless_gfx12_wmma()
+    # gfx12 keeps INT8 weights row-major unless asked; this test covers the tiled form
+    monkeypatch.setattr(hip, "_INT8_TILED_A_ON_GFX12", True)
     torch.manual_seed(5)
     n, k = 1024, 1792
     weight = QuantizedTensor.from_float(

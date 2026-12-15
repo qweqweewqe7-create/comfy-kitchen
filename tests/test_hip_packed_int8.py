@@ -6,6 +6,12 @@ from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
 from .conftest import skip_unless_gfx12_wmma
 
 
+@pytest.fixture(autouse=True)
+def _tiled_int8_on_gfx12(monkeypatch):
+    # gfx12 keeps INT8 weights row-major unless asked; these tests cover the tiled form
+    monkeypatch.setattr(hip, "_INT8_TILED_A_ON_GFX12", True)
+
+
 @pytest.mark.parametrize('m', [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 127, 128, 129, 256, 511, 512, 1024, 1025])
 @pytest.mark.parametrize('n', [512, 1280])
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16, torch.float32])
