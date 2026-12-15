@@ -60,7 +60,7 @@ __global__ __launch_bounds__(256) void gemv_int8_kernel(
     if (threadIdx.x == 0) {
         epi.init();
         C[static_cast<int64_t>(row) * ldc + col] =
-            static_cast<OutT>(epi(row, col, static_cast<float>(sum)));
+            static_cast<OutT>(pin_narrow<OutT, Epi>(epi(row, col, static_cast<float>(sum))));
     }
 }
 
@@ -318,7 +318,7 @@ __global__ __launch_bounds__(256) void gemv_int8_b_tiled_kernel(
             sum += __shfl_xor(sum, 2);
             sum += __shfl_xor(sum, 4);
             if (lane % 8 == 0)
-                C[static_cast<int64_t>(m) * ldc + col] = static_cast<OutT>(epi(m, col, static_cast<float>(sum)));
+                C[static_cast<int64_t>(m) * ldc + col] = static_cast<OutT>(pin_narrow<OutT, Epi>(epi(m, col, static_cast<float>(sum))));
         }
     }
 }
@@ -611,7 +611,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
                 float value = MmaInt8::get(acc[i][j], e) * row_scale;
                 value *= col_scale[j];
                 if constexpr (kBias) value += col_bias[j];
-                C[static_cast<int64_t>(r) * ldc + col] = static_cast<OutT>(value);
+                C[static_cast<int64_t>(r) * ldc + col] = static_cast<OutT>(pin_narrow<OutT, Epi>(value));
             }
         }
     }
