@@ -252,9 +252,9 @@ class TensorWiseINT8Layout(QuantizedLayout):
             or not qdata.is_contiguous()
         ):
             return weight
-        from comfy_kitchen.backends.hip import _has_nonduplicated_wmma
+        from comfy_kitchen.backends.hip import _has_nonduplicated_wmma, _keeps_row_major_int8
 
-        if not _has_nonduplicated_wmma(qdata.device):
+        if not _has_nonduplicated_wmma(qdata.device) or _keeps_row_major_int8(qdata.device):
             return weight
         if storage.dtype != torch.uint8 or storage.ndim != 1 or not storage.is_contiguous() or storage.device != qdata.device:
             raise ValueError("resident storage must be a contiguous byte buffer on the weight's device")

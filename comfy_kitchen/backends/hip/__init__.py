@@ -942,6 +942,12 @@ _HIP_FUSED_ACTS = (None, "none", "gelu_tanh", "swiglu", "situ")
 _INT8_TILED_A_ON_GFX12 = os.environ.get("COMFY_KITCHEN_INT8_TILED_A") == "1"
 
 
+def _keeps_row_major_int8(device: torch.device | int | None = None) -> bool:
+    """gfx12 keeps INT8 weights row-major as well: tiled-B (optimize_for_gemm) takes
+    the tiled-A route, 1-5% slower at MOSS/H3 shapes on the RX 9070 XT."""
+    return not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12
+
+
 def _use_tiled_int8(m: int, n: int, k: int, device: torch.device) -> bool:
     # Keep the small-M GEMV and the narrow/partial-K row-major tiles.
     if not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12:
