@@ -9,6 +9,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <type_traits>
+
 namespace comfy::hip_backend {
 
 // dtype codes match comfy_kitchen.backends.eager.quantization.DTYPE_TO_CODE
@@ -137,6 +139,18 @@ struct EpiRowwiseNoBias {
         return acc * scale_a[row] * scale_b[col];
     }
 };
+
+// The fp16 INT8 epilogue (EpiRowwiseNoBias into __half) ends in a bare fmul that
+// the backend folds with the f32->f16 conversion into v_fma_mix, rounding the
+// exact product once: on an f16 tie that lands 1 ulp off (acc * sa) * sb rounded
+// to fp32 first. contract(off) and -fno-fast-math do not stop the fold, so the
+// value is pinned as an fp32 result. Other epilogues and bf16 are left alone.
+template <typename OutT, typename Epi>
+__forceinline__ __device__ float pin_narrow(float v) {
+    if constexpr (std::is_same_v<OutT, __half> && std::is_same_v<Epi, EpiRowwiseNoBias>)
+        asm("" : "+v"(v));
+    return v;
+}
 
 __forceinline__ __device__ float to_float(__half v) { return __half2float(v); }
 __forceinline__ __device__ float to_float(__bf16 v) { return static_cast<float>(v); }

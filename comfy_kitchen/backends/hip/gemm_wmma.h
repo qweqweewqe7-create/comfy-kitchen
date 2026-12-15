@@ -24,6 +24,7 @@
 #include <type_traits>
 
 #include "device_arch.h"
+#include "epilogue.h"
 #include "mma.h"
 
 namespace comfy::hip_backend {
@@ -381,7 +382,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                                 const float f1 = epi.apply_cached(
                                     Mma::get(acc[i][j], 2 * p + 1), row_scale[i][2 * p + 1], col_scale[j], col_bias[j]);
                                 *reinterpret_cast<uint32_t*>(rowp + j * 16) =
-                                    dpp_pack_16bit_pair<OutT>(f0, f1, odd);
+                                    dpp_pack_16bit_pair<OutT>(pin_narrow<OutT, Epi>(f0), pin_narrow<OutT, Epi>(f1), odd);
                             }
                         }
                     }
@@ -412,7 +413,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                             col_bias[j]
                         );
 
-                        crow[col] = static_cast<OutT>(v);
+                        crow[col] = static_cast<OutT>(pin_narrow<OutT, Epi>(v));
                     }
                 }
             }
@@ -444,7 +445,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                             col_bias[j]
                         );
 
-                        crow[col] = static_cast<OutT>(v);
+                        crow[col] = static_cast<OutT>(pin_narrow<OutT, Epi>(v));
                     }
                 }
             }
@@ -480,7 +481,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                                 const float f0 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p), col_bias[j]);
                                 const float f1 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p + 1), col_bias[j]);
                                 *reinterpret_cast<uint32_t*>(rowp + j * 16) =
-                                    dpp_pack_16bit_pair<OutT>(f0, f1, odd);
+                                    dpp_pack_16bit_pair<OutT>(pin_narrow<OutT, Epi>(f0), pin_narrow<OutT, Epi>(f1), odd);
                             }
                         }
                     }
@@ -533,7 +534,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
                     const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
                     if (col >= N) continue;
                     crow[col] =
-                        static_cast<OutT>(epi(r, col, Mma::get(acc[i][j], e)));
+                        static_cast<OutT>(pin_narrow<OutT, Epi>(epi(r, col, Mma::get(acc[i][j], e))));
                 }
             }
         }
@@ -714,7 +715,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
                             const float f1 = epi.apply_cached(
                                 Mma::get(acc[i][j], 2 * p + 1), row_scale[i][2 * p + 1], col_scale[j], col_bias[j]);
                             *reinterpret_cast<uint32_t*>(rowp + j * 16) =
-                                dpp_pack_16bit_pair<OutT>(f0, f1, odd);
+                                dpp_pack_16bit_pair<OutT>(pin_narrow<OutT, Epi>(f0), pin_narrow<OutT, Epi>(f1), odd);
                         }
                     }
                 }
@@ -733,8 +734,8 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
                 for (int j = 0; j < TN; ++j) {
                     const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
                     if (col >= N) continue;
-                    crow[col] = static_cast<OutT>(
-                        epi.apply_cached(Mma::get(acc[i][j], e), sa, col_scale[j], col_bias[j]));
+                    crow[col] = static_cast<OutT>(pin_narrow<OutT, Epi>(
+                        epi.apply_cached(Mma::get(acc[i][j], e), sa, col_scale[j], col_bias[j])));
                 }
             }
         }
@@ -763,7 +764,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
                             const float f0 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p), col_bias[j]);
                             const float f1 = epi.apply_cached_alpha(Mma::get(acc[i][j], 2 * p + 1), col_bias[j]);
                             *reinterpret_cast<uint32_t*>(rowp + j * 16) =
-                                dpp_pack_16bit_pair<OutT>(f0, f1, odd);
+                                dpp_pack_16bit_pair<OutT>(pin_narrow<OutT, Epi>(f0), pin_narrow<OutT, Epi>(f1), odd);
                         }
                     }
                 }
