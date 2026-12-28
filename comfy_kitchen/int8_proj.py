@@ -49,10 +49,14 @@ if _HAVE_TRITON:
         x_ptr, p_ptr, q_ptr, s_ptr, h_ptr,
         m, k, r,
         bm: tl.constexpr, br: tl.constexpr, has_p: tl.constexpr,
+        n_tiles: tl.constexpr = 1,
     ):
         # Two passes over each row block: the absmax needs the whole rotated row before
         # any of it is quantized. The grid is a few blocks per SM/WGP, so the second pass
         # reads the block back from L2/MALL.
+        # On HIP/RDNA (64 KiB LDS), projections with 32 < r <= 128 tile along R in
+        # br=32 chunks (n_tiles in {2, 3, 4}) so each p-tile takes only 16 KiB LDS and
+        # accumulators stay in VGPRs without spilling while reading x once.
         cols = tl.arange(0, 256)
         for rb in range(tl.program_id(0), tl.cdiv(m, bm), tl.num_programs(0)):
             rows = rb * bm + tl.arange(0, bm)
@@ -60,25 +64,66 @@ if _HAVE_TRITON:
             xrow = x_ptr + rows.to(tl.int64)[:, None] * k + cols[None, :]
             amax = tl.zeros((bm,), tl.float32)
             if has_p:
-                rr = tl.arange(0, br)
-                acc = tl.zeros((bm, br), tl.float32)
-                prow = p_ptr + rr[None, :] * k + cols[:, None]
+                rr0 = tl.arange(0, br)
+                acc0 = tl.zeros((bm, br), tl.float32)
+                p0row = p_ptr + rr0[None, :] * k + cols[:, None]
+                if n_tiles >= 2:
+                    rr1 = br + tl.arange(0, br)
+                    acc1 = tl.zeros((bm, br), tl.float32)
+                    p1row = p_ptr + rr1[None, :] * k + cols[:, None]
+                if n_tiles >= 3:
+                    rr2 = 2 * br + tl.arange(0, br)
+                    acc2 = tl.zeros((bm, br), tl.float32)
+                    p2row = p_ptr + rr2[None, :] * k + cols[:, None]
+                if n_tiles >= 4:
+                    rr3 = 3 * br + tl.arange(0, br)
+                    acc3 = tl.zeros((bm, br), tl.float32)
+                    p3row = p_ptr + rr3[None, :] * k + cols[:, None]
             for g in range(0, k // 256):
                 x = tl.load(xrow + g * 256, mask=rmask[:, None], other=0.0,
                             eviction_policy="evict_last")
                 if has_p:
-                    p = tl.load(prow + g * 256, mask=(rr < r)[None, :], other=0.0)
-                    acc = tl.dot(x.to(h_ptr.dtype.element_ty), p.to(h_ptr.dtype.element_ty), acc)
+                    xd = x.to(h_ptr.dtype.element_ty)
+                    p0 = tl.load(p0row + g * 256, mask=(rr0 < r)[None, :], other=0.0)
+                    acc0 = tl.dot(xd, p0.to(h_ptr.dtype.element_ty), acc0)
+                    if n_tiles >= 2:
+                        p1 = tl.load(p1row + g * 256, mask=(rr1 < r)[None, :], other=0.0)
+                        acc1 = tl.dot(xd, p1.to(h_ptr.dtype.element_ty), acc1)
+                    if n_tiles >= 3:
+                        p2 = tl.load(p2row + g * 256, mask=(rr2 < r)[None, :], other=0.0)
+                        acc2 = tl.dot(xd, p2.to(h_ptr.dtype.element_ty), acc2)
+                    if n_tiles >= 4:
+                        p3 = tl.load(p3row + g * 256, mask=(rr3 < r)[None, :], other=0.0)
+                        acc3 = tl.dot(xd, p3.to(h_ptr.dtype.element_ty), acc3)
                 y = _h256(x.to(tl.float32), bm)
                 amax = tl.maximum(amax, tl.max(tl.abs(y), axis=1))
             scale = tl.maximum(amax * (1.0 / 127.0), 1e-30)
             tl.store(s_ptr + rows, scale, mask=rmask)
             if has_p:
+                hrow = h_ptr + rows.to(tl.int64)[:, None] * r
                 tl.store(
-                    h_ptr + rows.to(tl.int64)[:, None] * r + rr[None, :],
-                    acc.to(h_ptr.dtype.element_ty),
-                    mask=rmask[:, None] & (rr < r)[None, :],
+                    hrow + rr0[None, :],
+                    acc0.to(h_ptr.dtype.element_ty),
+                    mask=rmask[:, None] & (rr0 < r)[None, :],
                 )
+                if n_tiles >= 2:
+                    tl.store(
+                        hrow + rr1[None, :],
+                        acc1.to(h_ptr.dtype.element_ty),
+                        mask=rmask[:, None] & (rr1 < r)[None, :],
+                    )
+                if n_tiles >= 3:
+                    tl.store(
+                        hrow + rr2[None, :],
+                        acc2.to(h_ptr.dtype.element_ty),
+                        mask=rmask[:, None] & (rr2 < r)[None, :],
+                    )
+                if n_tiles >= 4:
+                    tl.store(
+                        hrow + rr3[None, :],
+                        acc3.to(h_ptr.dtype.element_ty),
+                        mask=rmask[:, None] & (rr3 < r)[None, :],
+                    )
             inv = 1.0 / scale
             qrow = q_ptr + rows.to(tl.int64)[:, None] * k + cols[None, :]
             for g in range(0, k // 256):
@@ -93,31 +138,34 @@ if _HAVE_TRITON:
 _sm_count: dict[int, int] = {}
 
 # RDNA/HIP workgroups have 64 KiB LDS (CUDA sm_86/89/120 have 99 KiB).
-# With GROUP=256 and bf16/fp16 dot operands, br=128 alone consumes 256*128*2 = 64 KiB
-# of LDS, leaving no room for x on 64 KiB RDNA LDS; cap MAX_PROJ=64 on HIP and fall
-# back to the HIP ConvRot quantizer + F.linear for wider stacked projections (e.g. QKV R=96).
+# On HIP, projections with 32 < r <= 128 (such as stacked QKV with r=96) tile in
+# br=32 chunks (n_tiles=2..4), keeping each p-tile to 16 KiB LDS and avoiding VGPR spills.
 _IS_HIP = bool(getattr(torch.version, "hip", None))
 _SMEM_BUDGET = 48 * 1024 if _IS_HIP else 96 * 1024
 # the widest projection held in registers; wider ones run as a separate F.linear
-MAX_PROJ = 64 if _IS_HIP else 128
+MAX_PROJ = 128
 
 
-def _launch_config(k: int, r: int, x_bytes: int) -> tuple[int, int, int, int]:
-    """(rows per block, warps, blocks per SM/WGP; 0 = one block per row block, num_stages).
+def _launch_config(k: int, r: int, x_bytes: int) -> tuple[int, int, int, int, int, int]:
+    """(rows per block, tile br, warps, blocks per SM/WGP, num_stages, n_tiles).
 
     Rows per block shrink until one group of x and of the projection fit the
     shared memory / LDS the dot stages them in.
     """
     if r == 0:
-        return 16, 8, 2, (1 if _IS_HIP else 2)
+        return 16, 16, 8, 2, (1 if _IS_HIP else 2), 1
+    if _IS_HIP and r > 32:
+        n_tiles = (r + 31) // 32
+        # Benchmarked on gfx1201 (RX 9070 XT): 16-bit inputs peak at warps=4/per_sm=4
+        # (-49.6% on MOSS QKV fp16), fp32 inputs peak at warps=8/per_sm=0 (-27% to -33%).
+        warps, per_sm = (4, 4) if x_bytes <= 2 else (8, 0)
+        return 32, 32, warps, per_sm, 1, n_tiles
     bm, warps, per_sm = (64, 8, 2) if r > 32 else (32, 4, 4 if k <= 4096 else 0)
     br = max(16, triton.next_power_of_2(r))
     num_stages = 1 if _IS_HIP else 2
-    # In the dot, x is cast to out_dtype (2B) and p is 2B, but fp32 x is also live in
-    # registers/LDS before cast; conservatively bound using x_bytes.
     while bm > 16 and GROUP * (bm * x_bytes + br * 2) > _SMEM_BUDGET:
         bm //= 2
-    return bm, warps, per_sm, num_stages
+    return bm, br, warps, per_sm, num_stages, 1
 
 
 def _eager(x, proj, out_dtype):
@@ -175,7 +223,7 @@ def quantize_int8_convrot_proj(
         return q, s, torch.nn.functional.linear(x.to(out_dtype), proj.to(out_dtype))
     if proj is not None:
         proj = proj.to(out_dtype).contiguous()
-    bm, warps, per_sm, num_stages = _launch_config(k, r, x.element_size())
+    bm, br, warps, per_sm, num_stages, n_tiles = _launch_config(k, r, x.element_size())
     blocks = triton.cdiv(m, bm)
     if per_sm:
         dev = x.device.index if x.device.index is not None else torch.cuda.current_device()
@@ -187,7 +235,7 @@ def quantize_int8_convrot_proj(
             x, x if proj is None else proj, q, s,
             torch.empty(0, dtype=out_dtype, device=x.device) if h is None else h,
             m, k, r,
-            bm=bm, br=max(16, triton.next_power_of_2(r)), has_p=proj is not None,
+            bm=bm, br=br, has_p=proj is not None, n_tiles=n_tiles,
             num_warps=warps, num_stages=num_stages,
         )
     return q, s, h
