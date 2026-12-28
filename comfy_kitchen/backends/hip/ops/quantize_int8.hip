@@ -27,6 +27,9 @@ inline bool convrot_transposed_forced() {
 }
 
 inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_size) {
+    if (convrot_fp32_row_enabled()) {
+        return false;
+    }
     if (in_code != 2 || group_size != 256 || M < 1024 || K < 2560 || K > 16384) {
         return false;
     }
@@ -332,7 +335,7 @@ void launch_convrot_quant_global_managed(
     }
 
     dispatch_convrot_row_type(
-        in_dtype,
+        convrot_int8_row_dtype(in_dtype),
         LaunchConvrotQuantGlobalManaged<ACT, TILED_QOUT>{
             x,
             in_dtype,

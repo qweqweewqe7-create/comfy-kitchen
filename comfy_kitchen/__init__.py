@@ -10,6 +10,7 @@ from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
 # The adapters API imports eager ops and tensor layouts, which need the CUDA module in place.
 from . import adapters
+from .int8_proj import int8_mm_quantized, quantize_int8_convrot_proj
 from .backends.cuda import sol_attn_chunked  # chunked-producer form of sol_attn (HIP's below)
 from .backends.cuda import memmove_ as _memmove_
 from .backends.eager.quantization import DTYPE_TO_CODE
@@ -67,6 +68,8 @@ else:
     registry.mark_unavailable("hip", "PyTorch ROCm/HIP runtime not available")
 
 __all__ = [
+    "int8_mm_quantized",
+    "quantize_int8_convrot_proj",
     # Normalization
     "adaln",
     "rms_gated_residual",

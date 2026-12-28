@@ -685,6 +685,10 @@ def _convrot_supported(
     return max_k > 0 and k <= max_k
 
 
+def _convrot_fp32_row_enabled() -> bool:
+    return os.environ.get("COMFY_KITCHEN_CONVROT_FP32_ROW") == "1"
+
+
 def _rotate_quant_int8(
     x2d: torch.Tensor, group_size: int, input_act: str | None = None,
     act_weight: torch.Tensor | None = None, act_eps: float = 0.0,
@@ -712,7 +716,12 @@ def _rotate_quant_int8(
             )
             return q, scales
 
-        workspace_per_row = x_arg.element_size() * k + 4 * (k // 256)
+        spill_dtype = (
+            torch.float32
+            if (_convrot_fp32_row_enabled() and x_arg.dtype in (torch.float16, torch.bfloat16))
+            else x_arg.dtype
+        )
+        workspace_per_row = spill_dtype.itemsize * k + 4 * (k // 256)
         # Tiled chunks start on an M-tile boundary. Reserve at least one tile
         # of workspace, just as the row-major path reserves at least one row.
         row_unit = 128 if tiled_output else 1
@@ -735,7 +744,7 @@ def _rotate_quant_int8(
         )
         chunk_rows = min(m, (units + chunk_count - 1) // chunk_count * row_unit)
         spill_rotated = torch.empty(
-            (chunk_rows, k), dtype=x_arg.dtype, device=x2d.device
+            (chunk_rows, k), dtype=spill_dtype, device=x2d.device
         )
         spill_partials = torch.empty(
             (chunk_rows, k // 256), dtype=torch.float32, device=x2d.device
@@ -819,6 +828,16 @@ def _fused_rms_norm_ok(x: torch.Tensor, convrot: bool, group_size: int) -> bool:
     # the spill answer reads the current device's LDS budget, as in _rotate_quant_int8
     with torch.cuda.device(x.device):
         return not _convrot_int8_needs_spill(m, k, DTYPE_TO_CODE[x.dtype], x.device)
+
+
+def quantize_int8_rowwise_convrot(
+    x: torch.Tensor,
+    group_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Standalone ConvRot row-wise INT8 quantizer for (M, K) activations."""
+    x2d = x.reshape(-1, x.shape[-1]).contiguous()
+    q, scales = _rotate_quant_int8(x2d, group_size)
+    return q.reshape(x.shape), scales.reshape(*x.shape[:-1], 1)
 
 
 def quantize_and_rotate_rowwise(

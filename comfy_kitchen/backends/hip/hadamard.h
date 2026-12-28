@@ -14,6 +14,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -86,12 +88,30 @@ inline int convrot_max_k(int in_dtype, int block_threads = 256) {
     return static_cast<int>((static_cast<size_t>(lds) - static_lds) / element_size);
 }
 
+inline bool convrot_fp32_row_enabled() {
+    const char* value = std::getenv("COMFY_KITCHEN_CONVROT_FP32_ROW");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// When COMFY_KITCHEN_CONVROT_FP32_ROW=1, keep rotated INT8 G=256 rows in FP32
+// before quantization so bf16/fp16 inputs match fp32-cast inputs bit-for-bit
+// (comfy-kitchen#289 / anima_lora kernel_divides_fp32), while keeping the
+// default ComfyUI bit-exact bf16 staging contract when unset.
+inline int convrot_int8_row_dtype(int in_dtype) {
+    return (convrot_fp32_row_enabled() && (in_dtype == 1 || in_dtype == 2)) ? 0 : in_dtype;
+}
+
 inline int convrot_quant_fused_block_threads(int M, int K) {
     if (M == 1) {
         return 512;
     }
     if (K == kConvRotGroup256) {
         return 64;
+    }
+    // RDNA4 Anima (K=2048 = 8 groups of 256): never launch >512 threads (8*64),
+    // and use 128 threads for high CU occupancy on model-sized batches.
+    if (K == 2048) {
+        return M >= 256 ? 128 : 512;
     }
     // RDNA4 MOSS-Image widths (attention/FFN-in 3072, SiTU FFN-down 8192): with many
     // rows, narrower blocks keep more rows resident per CU. Short M keeps the wide block.
@@ -134,7 +154,7 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
     if (block_threads <= 0 || (block_threads % 64) != 0) {
         return false;
     }
-    const size_t row_element_size = convrot_row_element_size(in_dtype);
+    const size_t row_element_size = convrot_row_element_size(convrot_int8_row_dtype(in_dtype));
     if (row_element_size == 0) {
         return false;
     }
@@ -156,7 +176,7 @@ inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
     if (convrot_fused_lds_fits(K, preferred, in_dtype)) {
         return preferred;
     }
-    static constexpr int kFallbackBlocks[] = {768, 640, 512, 64};
+    static constexpr int kFallbackBlocks[] = {768, 640, 512, 256, 128, 64};
     for (int block_threads : kFallbackBlocks) {
         // Once a wide row can only fit the one-wave schedule, each workgroup
         // serializes dozens of G=256 rotations. The cooperative
@@ -1811,7 +1831,7 @@ inline void launch_convrot_quant(
         if (block_threads > 0) {
             bool launched = false;
             dispatch_convrot_row_type(
-                in_dtype,
+                convrot_int8_row_dtype(in_dtype),
                 LaunchConvrotQuantFusedForRow<ACT, TILED_QOUT>{
                     x, in_dtype, qout, scaleout, M, K, nullptr, 0.0f, stream, block_threads,
                     &launched});
@@ -1855,7 +1875,7 @@ inline void launch_convrot_quant_rms_norm(
     bool launched = false;
     if (block_threads > 0) {
         dispatch_convrot_row_type(
-            in_dtype,
+            convrot_int8_row_dtype(in_dtype),
             LaunchConvrotQuantFusedForRow<kActRmsNorm, TILED_QOUT>{
                 x, in_dtype, qout, scaleout, M, K, act_weight, act_eps, stream, block_threads,
                 &launched});
