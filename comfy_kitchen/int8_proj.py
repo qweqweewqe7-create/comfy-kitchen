@@ -92,28 +92,32 @@ if _HAVE_TRITON:
 
 _sm_count: dict[int, int] = {}
 
-# RDNA/HIP workgroups have 64 KiB LDS (budget 60 KiB); CUDA sm_86/89/120 have 99 KiB (96 KiB).
+# RDNA/HIP workgroups have 64 KiB LDS (CUDA sm_86/89/120 have 99 KiB).
+# With GROUP=256 and bf16/fp16 dot operands, br=128 alone consumes 256*128*2 = 64 KiB
+# of LDS, leaving no room for x on 64 KiB RDNA LDS; cap MAX_PROJ=64 on HIP and fall
+# back to the HIP ConvRot quantizer + F.linear for wider stacked projections (e.g. QKV R=96).
 _IS_HIP = bool(getattr(torch.version, "hip", None))
-_SMEM_BUDGET = 60 * 1024 if _IS_HIP else 96 * 1024
+_SMEM_BUDGET = 48 * 1024 if _IS_HIP else 96 * 1024
 # the widest projection held in registers; wider ones run as a separate F.linear
-MAX_PROJ = 128
+MAX_PROJ = 64 if _IS_HIP else 128
 
 
-def _launch_config(k: int, r: int, x_bytes: int) -> tuple[int, int, int]:
-    """(rows per block, warps, blocks per SM/WGP; 0 = one block per row block).
+def _launch_config(k: int, r: int, x_bytes: int) -> tuple[int, int, int, int]:
+    """(rows per block, warps, blocks per SM/WGP; 0 = one block per row block, num_stages).
 
     Rows per block shrink until one group of x and of the projection fit the
     shared memory / LDS the dot stages them in.
     """
     if r == 0:
-        return 16, 8, 2
+        return 16, 8, 2, (1 if _IS_HIP else 2)
     bm, warps, per_sm = (64, 8, 2) if r > 32 else (32, 4, 4 if k <= 4096 else 0)
     br = max(16, triton.next_power_of_2(r))
-    # On HIP with num_stages=2, Triton double-buffers operands in LDS; account for 2 stages.
-    stage_mul = 2 if _IS_HIP else 1
-    while bm > 16 and stage_mul * GROUP * (bm * x_bytes + br * 2) > _SMEM_BUDGET:
+    num_stages = 1 if _IS_HIP else 2
+    # In the dot, x is cast to out_dtype (2B) and p is 2B, but fp32 x is also live in
+    # registers/LDS before cast; conservatively bound using x_bytes.
+    while bm > 16 and GROUP * (bm * x_bytes + br * 2) > _SMEM_BUDGET:
         bm //= 2
-    return bm, warps, per_sm
+    return bm, warps, per_sm, num_stages
 
 
 def _eager(x, proj, out_dtype):
@@ -160,11 +164,18 @@ def quantize_int8_convrot_proj(
     if m == 0:
         return q, s, h
     if r > MAX_PROJ:
+        if _IS_HIP:
+            from comfy_kitchen.backends import hip as ckh
+
+            if ckh._C is not None:
+                x_q = x if (x.dtype == torch.float32 or ckh._convrot_fp32_row_enabled()) else x.float()
+                q, s = ckh.quantize_int8_rowwise_convrot(x_q, GROUP)
+                return q, s, torch.nn.functional.linear(x.to(out_dtype), proj.to(out_dtype))
         q, s, _ = quantize_int8_convrot_proj(x)
-        return q, s, x.to(out_dtype) @ proj.to(out_dtype).T
+        return q, s, torch.nn.functional.linear(x.to(out_dtype), proj.to(out_dtype))
     if proj is not None:
         proj = proj.to(out_dtype).contiguous()
-    bm, warps, per_sm = _launch_config(k, r, x.element_size())
+    bm, warps, per_sm, num_stages = _launch_config(k, r, x.element_size())
     blocks = triton.cdiv(m, bm)
     if per_sm:
         dev = x.device.index if x.device.index is not None else torch.cuda.current_device()
@@ -177,7 +188,7 @@ def quantize_int8_convrot_proj(
             torch.empty(0, dtype=out_dtype, device=x.device) if h is None else h,
             m, k, r,
             bm=bm, br=max(16, triton.next_power_of_2(r)), has_p=proj is not None,
-            num_warps=warps, num_stages=2,
+            num_warps=warps, num_stages=num_stages,
         )
     return q, s, h
 
