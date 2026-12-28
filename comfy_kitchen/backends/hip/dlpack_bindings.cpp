@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -855,8 +856,13 @@ void quantize_int8_convrot(nb::ndarray<> x, nb::ndarray<> q, nb::ndarray<> scale
     if (spill_rotated.has_value()) {
         require_dtype(*spill_rotated, 0, 2, kFn, "spill_rotated");
         require_len(*spill_rotated, static_cast<int64_t>(M) * K, kFn, "spill_rotated");
-        if (map_dtype_to_code(spill_rotated->dtype()) != map_dtype_to_code(x.dtype())) {
-            throw std::runtime_error(std::string(kFn) + ": spill_rotated dtype must match x");
+        const int x_code = map_dtype_to_code(x.dtype());
+        const char* fp32_row_env = std::getenv("COMFY_KITCHEN_CONVROT_FP32_ROW");
+        const bool fp32_row = fp32_row_env != nullptr && std::strcmp(fp32_row_env, "1") == 0;
+        const int expected_spill_code = (fp32_row && (x_code == 1 || x_code == 2)) ? 0 : x_code;
+        if (map_dtype_to_code(spill_rotated->dtype()) != expected_spill_code) {
+            throw std::runtime_error(
+                std::string(kFn) + ": spill_rotated dtype must match expected row dtype");
         }
         require_packed_contiguous(*spill_rotated, kFn, "spill_rotated");
         spill_rotated_ptr = spill_rotated->data();
