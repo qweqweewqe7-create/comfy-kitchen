@@ -214,8 +214,9 @@ def quantize_int8_convrot_proj(
     if r > MAX_PROJ:
         if _IS_HIP:
             from comfy_kitchen.backends import hip as ckh
+            from comfy_kitchen.registry import registry
 
-            if ckh._C is not None:
+            if registry.is_available("hip") and ckh._C is not None:
                 x_q = x if (x.dtype == torch.float32 or ckh._convrot_fp32_row_enabled()) else x.float()
                 q, s = ckh.quantize_int8_rowwise_convrot(x_q, GROUP)
                 return q, s, torch.nn.functional.linear(x.to(out_dtype), proj.to(out_dtype))
@@ -251,8 +252,9 @@ def _int8_mm_quantized_hip(
 ) -> torch.Tensor | None:
     from comfy_kitchen.backends import hip as ckh
     from comfy_kitchen.backends.eager.quantization import DTYPE_TO_CODE
+    from comfy_kitchen.registry import registry
 
-    if ckh._C is None:
+    if not registry.is_available("hip") or not ckh.has_wmma() or ckh._C is None:
         return None
     m, k = x_qdata.shape
     n = weight.shape[0]
@@ -314,7 +316,10 @@ def int8_mm_quantized(
     bias_arg = (ckc._gemm_vector_arg(bias, x_qdata.device, out_dtype) if bias is not None
                 else ckc._empty_cuda_tensor(x_qdata.device, out_dtype))
     w = ckc._wrap_for_dlpack
-    if ckc._cuda_device_supports_cutlass_int8_dequant(x_qdata):
+    if (
+        not ckc._DISABLE_CUTLASS_INT8
+        and ckc._cuda_device_supports_cutlass_int8_dequant(x_qdata)
+    ):
         ws_n = ws if ws.numel() == n else ws.reshape(-1).expand(n).contiguous()
         if ckc._C.cutlass_int8_dequant(
             w(x_qdata), w(weight), w(x_scale), w(ws_n), w(bias_arg), w(out), code, stream

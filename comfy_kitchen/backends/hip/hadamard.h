@@ -109,15 +109,9 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         return 64;
     }
     // RDNA4 Anima (K=2048 = 8 groups of 256): never launch >512 threads (8*64),
-    // and default to 128 threads for high CU occupancy on model-sized batches.
-    // COMFY_KITCHEN_CONVROT_K2048_THREADS (64|128|256|512) allows runtime sweeps.
+    // and use 128 threads for high CU occupancy on model-sized batches
+    // (benchmarked fastest across bf16/fp16/fp32 on gfx1201).
     if (K == 2048) {
-        if (const char* env = std::getenv("COMFY_KITCHEN_CONVROT_K2048_THREADS")) {
-            const int v = std::atoi(env);
-            if (v == 64 || v == 128 || v == 256 || v == 512) {
-                return v;
-            }
-        }
         return M >= 256 ? 128 : 512;
     }
     // RDNA4 MOSS-Image widths (attention/FFN-in 3072, SiTU FFN-down 8192): with many
@@ -183,7 +177,7 @@ inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
     if (convrot_fused_lds_fits(K, preferred, in_dtype)) {
         return preferred;
     }
-    static constexpr int kFallbackBlocks[] = {768, 640, 512, 256, 128, 64};
+    static constexpr int kFallbackBlocks[] = {768, 640, 512, 64};
     for (int block_threads : kFallbackBlocks) {
         // Once a wide row can only fit the one-wave schedule, each workgroup
         // serializes dozens of G=256 rotations. The cooperative
@@ -857,11 +851,16 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     float abs_max = 0.0f;
 
     // RmsNorm needs the row's mean square before the first group.
+    // Under COMFY_KITCHEN_CONVROT_FP32_ROW=1, RowT is float even when x/act_weight
+    // are fp16/bf16 (in_dtype=1/2); always read x and act_weight via in_dtype when
+    // sizeof(RowT) != 2 so we never read past 16-bit buffers.
     float rstd = 1.0f;
     if constexpr (ACT == kActRmsNorm) {
         float sum_sq = 0.0f;
         for (int c = tid; c < K; c += BLOCK_THREADS) {
-            const float v = load_row_value(static_cast<const RowT*>(x)[row_offset + c]);
+            const float v = sizeof(RowT) == 2
+                ? load_row_value(static_cast<const RowT*>(x)[row_offset + c])
+                : load_in(x, row_offset + c, in_dtype);
             sum_sq += v * v;
         }
         sum_sq = block_reduce_sum<kWarps>(sum_sq, warp_smem, &block_smem);
@@ -882,12 +881,23 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         float xv3 = 0.0f;
         if (active) {
             if constexpr (ACT == kActRmsNorm) {
-                const RowT* xr = static_cast<const RowT*>(x) + in_row_offset;
-                const RowT* wr = static_cast<const RowT*>(act_weight);
-                xv0 = load_row_value(xr[col]) * rstd * load_row_value(wr[col]);
-                xv1 = load_row_value(xr[col + 1]) * rstd * load_row_value(wr[col + 1]);
-                xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
-                xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
+                if constexpr (sizeof(RowT) == 2) {
+                    const RowT* xr = static_cast<const RowT*>(x) + in_row_offset;
+                    const RowT* wr = static_cast<const RowT*>(act_weight);
+                    xv0 = load_row_value(xr[col]) * rstd * load_row_value(wr[col]);
+                    xv1 = load_row_value(xr[col + 1]) * rstd * load_row_value(wr[col + 1]);
+                    xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
+                    xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
+                } else {
+                    xv0 = load_in(x, in_row_offset + col, in_dtype) * rstd *
+                          load_in(act_weight, col, in_dtype);
+                    xv1 = load_in(x, in_row_offset + col + 1, in_dtype) * rstd *
+                          load_in(act_weight, col + 1, in_dtype);
+                    xv2 = load_in(x, in_row_offset + col + 2, in_dtype) * rstd *
+                          load_in(act_weight, col + 2, in_dtype);
+                    xv3 = load_in(x, in_row_offset + col + 3, in_dtype) * rstd *
+                          load_in(act_weight, col + 3, in_dtype);
+                }
             } else if constexpr (ACT == kActNone) {
                 if constexpr (sizeof(RowT) == 2) {
                     load_input_act4_16bit<RowT>(x, in_row_offset, col, xv0, xv1, xv2, xv3);
