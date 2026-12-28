@@ -109,8 +109,15 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         return 64;
     }
     // RDNA4 Anima (K=2048 = 8 groups of 256): never launch >512 threads (8*64),
-    // and use 128 threads for high CU occupancy on model-sized batches.
+    // and default to 128 threads for high CU occupancy on model-sized batches.
+    // COMFY_KITCHEN_CONVROT_K2048_THREADS (64|128|256|512) allows runtime sweeps.
     if (K == 2048) {
+        if (const char* env = std::getenv("COMFY_KITCHEN_CONVROT_K2048_THREADS")) {
+            const int v = std::atoi(env);
+            if (v == 64 || v == 128 || v == 256 || v == 512) {
+                return v;
+            }
+        }
         return M >= 256 ? 128 : 512;
     }
     // RDNA4 MOSS-Image widths (attention/FFN-in 3072, SiTU FFN-down 8192): with many
