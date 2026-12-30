@@ -603,6 +603,9 @@ __global__ __launch_bounds__(1024, 8) void gemm_wmma_big256_kernel(
     auto store_a = [&](int buf) { gstore(As(buf) + s_off, ra); };
     auto store_b = [&](int buf) { gstore(Bs(buf) + s_off, rb); };
     auto lds_barrier = [] {
+        // The stores above are inline asm, which the compiler's wait insertion does not
+        // count: without this wait another wave can pass the barrier and read the old tile.
+        asm volatile("s_wait_dscnt 0x0" ::: "memory");
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
