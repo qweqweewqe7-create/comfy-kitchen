@@ -942,15 +942,28 @@ _HIP_FUSED_ACTS = (None, "none", "gelu_tanh", "swiglu", "situ")
 _INT8_TILED_A_ON_GFX12 = os.environ.get("COMFY_KITCHEN_INT8_TILED_A") == "1"
 
 
-def _keeps_row_major_int8(device: torch.device | int | None = None) -> bool:
-    """gfx12 keeps INT8 weights row-major as well: tiled-B (optimize_for_gemm) takes
-    the tiled-A route, 1-5% slower at MOSS/H3 shapes on the RX 9070 XT."""
-    return not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12
+def _keeps_row_major_int8(device: torch.device | int | None = None, k: int | None = None) -> bool:
+    """RDNA4 INT8 layout policy:
+    - gfx1200 (RX 9060 / 9060 XT): tiled-A+B beats row-major across all model shapes
+      (up to 1.87x on 16 KiB strides and 1.06-1.11x on 6K/8K shapes).
+    - gfx1201 (RX 9070 / 9070 XT): row-major is 1-5% faster at MOSS/H3/6K shapes,
+      except when K is a multiple of 16384 (16 KiB INT8 stride aliasing, e.g. Krea2
+      mlp.down) where tiled-A+B wins by ~11%.
+    - COMFY_KITCHEN_INT8_TILED_A=1 forces tiled-A+B on all gfx12 devices.
+    """
+    if _INT8_TILED_A_ON_GFX12:
+        return False
+    arch = _gfx_arch(device)
+    if arch == "gfx1200":
+        return False
+    if arch in _ARCH_WMMA_GFX12:
+        return not (k is not None and k % 16384 == 0)
+    return False
 
 
 def _use_tiled_int8(m: int, n: int, k: int, device: torch.device) -> bool:
     # Keep the small-M GEMV and the narrow/partial-K row-major tiles.
-    if not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12:
+    if _keeps_row_major_int8(device, k):
         return False
     return m > 8 and n > 64 and k > 0 and k % 128 == 0 and _has_nonduplicated_wmma(device)
 
